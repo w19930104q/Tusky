@@ -32,5 +32,8 @@ interface AccountDao {
     suspend fun delete(account: AccountEntity)
 
     @Query("SELECT * FROM AccountEntity ORDER BY isActive DESC")
+    suspend fun getAllAccounts(): List<AccountEntity>
+
+    @Query("SELECT * FROM AccountEntity ORDER BY isActive DESC")
     fun allAccounts(): Flow<List<AccountEntity>>
 }

@@ -29,10 +29,13 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -53,18 +56,44 @@ class AccountManager @Inject constructor(
     /** A StateFlow that will update everytime an account in the database changes, is added or removed.
      *  The first account is the currently active one.
      */
-    val accountsFlow: StateFlow<List<AccountEntity>> = runBlocking {
-        accountDao.allAccounts()
-            .stateIn(CoroutineScope(applicationScope.coroutineContext + Dispatchers.IO))
+    private val accountsState: MutableStateFlow<List<AccountEntity>> = MutableStateFlow(
+        runBlocking { accountDao.getAllAccounts() }
+    )
+
+    val accountsFlow: StateFlow<List<AccountEntity>> = accountsState.asStateFlow()
+
+    private val activeAccountIdState: MutableStateFlow<Long?> = MutableStateFlow(
+        accountsState.value.firstOrNull { it.isActive }?.id ?: accountsState.value.firstOrNull()?.id
+    )
+
+    init {
+        applicationScope.launch(Dispatchers.IO) {
+            accountDao.allAccounts().collect { accounts ->
+                accountsState.value = accounts
+                if (activeAccountIdState.value !in accounts.map { it.id }) {
+                    activeAccountIdState.value = accounts.firstOrNull { it.isActive }?.id
+                        ?: accounts.firstOrNull()?.id
+                }
+            }
+        }
     }
 
     /** A snapshot of all accounts in the database with the active account first */
     val accounts: List<AccountEntity>
-        get() = accountsFlow.value
+        get() = accountsState.value
 
     /** A snapshot currently active account, if there is one */
     val activeAccount: AccountEntity?
-        get() = accounts.firstOrNull()
+        get() {
+            val accounts = accountsState.value
+            val activeAccountId = activeAccountIdState.value
+            return accounts.firstOrNull { it.id == activeAccountId }
+                ?: accounts.firstOrNull { it.isActive }
+                ?: accounts.firstOrNull()
+        }
+
+    /** The local database id of the account that is active for this process. */
+    val activeAccountId: StateFlow<Long?> = activeAccountIdState.asStateFlow()
 
     /** Returns a StateFlow for updates to the currently active account.
      *  Note that always the same account will be emitted,
@@ -94,38 +123,43 @@ class AccountManager @Inject constructor(
         clientSecret: String,
         oauthScopes: String,
         newAccount: Account
-    ) = db.withTransaction {
-        activeAccount?.let {
-            Log.d(TAG, "addAccount: saving account with id " + it.id)
-            accountDao.insertOrReplace(it.copy(isActive = false))
+    ): AccountEntity {
+        val addedAccount = db.withTransaction {
+            activeAccount?.let {
+                Log.d(TAG, "addAccount: saving account with id " + it.id)
+                accountDao.insertOrReplace(it.copy(isActive = false))
+            }
+            // check if this is a relogin with an existing account, if yes update it, otherwise create a new one
+            val existingAccount = accounts.find { account ->
+                domain == account.domain && newAccount.id == account.accountId
+            }
+            val newAccountEntity = if (existingAccount != null) {
+                existingAccount.copy(
+                    accessToken = accessToken,
+                    clientId = clientId,
+                    clientSecret = clientSecret,
+                    oauthScopes = oauthScopes,
+                    isActive = true
+                )
+            } else {
+                val maxAccountId = accounts.maxOfOrNull { it.id } ?: 0
+                val newAccountId = maxAccountId + 1
+                AccountEntity(
+                    id = newAccountId,
+                    domain = domain.lowercase(Locale.ROOT),
+                    accessToken = accessToken,
+                    clientId = clientId,
+                    clientSecret = clientSecret,
+                    oauthScopes = oauthScopes,
+                    isActive = true,
+                    accountId = newAccount.id
+                )
+            }
+            updateAccount(newAccountEntity, newAccount)
+            newAccountEntity
         }
-        // check if this is a relogin with an existing account, if yes update it, otherwise create a new one
-        val existingAccount = accounts.find { account ->
-            domain == account.domain && newAccount.id == account.accountId
-        }
-        val newAccountEntity = if (existingAccount != null) {
-            existingAccount.copy(
-                accessToken = accessToken,
-                clientId = clientId,
-                clientSecret = clientSecret,
-                oauthScopes = oauthScopes,
-                isActive = true
-            )
-        } else {
-            val maxAccountId = accounts.maxOfOrNull { it.id } ?: 0
-            val newAccountId = maxAccountId + 1
-            AccountEntity(
-                id = newAccountId,
-                domain = domain.lowercase(Locale.ROOT),
-                accessToken = accessToken,
-                clientId = clientId,
-                clientSecret = clientSecret,
-                oauthScopes = oauthScopes,
-                isActive = true,
-                accountId = newAccount.id
-            )
-        }
-        updateAccount(newAccountEntity, newAccount)
+        refreshAccountsSnapshot(addedAccount.id)
+        return activeAccount ?: addedAccount
     }
 
     /**
@@ -184,25 +218,50 @@ class AccountManager @Inject constructor(
             accountDao.insertOrReplace(otherAccountActive)
             otherAccountActive
         }
+    }.also {
+        refreshAccountsSnapshot()
     }
 
     /**
      * Changes the active account
      * @param accountId the database id of the new active account
      */
-    suspend fun setActiveAccount(accountId: Long) = db.withTransaction {
+    suspend fun setActiveAccount(accountId: Long): AccountEntity? {
         Log.d(TAG, "setActiveAccount $accountId")
 
-        val newActiveAccount = accounts.find { (id) ->
-            id == accountId
-        } ?: return@withTransaction // invalid accountId passed, do nothing
+        val switchedAccount = db.withTransaction {
+            val accounts = accountDao.getAllAccounts()
+            val newActiveAccount = accounts.firstOrNull { it.id == accountId }
+                ?: return@withTransaction null // invalid accountId passed, do nothing
 
-        activeAccount?.let {
-            accountDao.insertOrReplace(it.copy(isActive = false))
-        }
+            val currentActiveAccount = accounts.firstOrNull { it.isActive && it.id != accountId }
+            currentActiveAccount?.let {
+                accountDao.insertOrReplace(it.copy(isActive = false))
+            }
 
-        accountDao.insertOrReplace(newActiveAccount.copy(isActive = true))
+            accountDao.insertOrReplace(newActiveAccount.copy(isActive = true))
+            newActiveAccount.copy(isActive = true)
+        } ?: return null
+
+        accountsState.value = (accountsState.value.filterNot { it.id == switchedAccount.id } + switchedAccount)
+            .map { account -> account.copy(isActive = account.id == switchedAccount.id) }
+            .sortedByDescending { it.isActive }
+        activeAccountIdState.value = switchedAccount.id
+        return accountsState.value.firstOrNull { it.id == switchedAccount.id }
     }
+
+    private suspend fun refreshAccountsSnapshot(preferredActiveAccountId: Long? = null) {
+        val accounts = accountDao.getAllAccounts()
+        accountsState.value = accounts
+        activeAccountIdState.value = preferredActiveAccountId
+            ?: accounts.firstOrNull { it.isActive }?.id
+            ?: accounts.firstOrNull()?.id
+    }
+
+    /**
+     * Changes the active account and waits until the in-memory account snapshot matches the database.
+     */
+    suspend fun switchToAccount(accountId: Long): AccountEntity? = setActiveAccount(accountId)
 
     /**
      * @return true if at least one account has notifications enabled

@@ -46,26 +46,30 @@ class NotificationFetcher @Inject constructor(
     private val notificationService: NotificationService,
 ) {
     suspend fun fetchAndShow(accountId: Long?) {
-        for (account in accountManager.accounts) {
-            if (accountId != null && account.id != accountId) {
-                continue
-            }
+        val account = if (accountId != null) {
+            accountManager.getAccountById(accountId)
+        } else {
+            // Periodic background synchronization is intentionally scoped to the account that is
+            // active when the worker runs. One-time push workers pass the account they address.
+            accountManager.activeAccount
+        } ?: return
 
-            if (account.notificationsEnabled) {
-                try {
-                    val notifications = fetchNewNotifications(account)
-                        .filter { notificationService.filterNotification(account, it.type) }
-                        .sortedWith(
-                            compareBy({ it.id.length }, { it.id })
-                        ) // oldest notifications first
+        if (!account.notificationsEnabled) {
+            return
+        }
 
-                    eventHub.dispatch(NewNotificationsEvent(account.accountId, notifications))
+        try {
+            val notifications = fetchNewNotifications(account)
+                .filter { notificationService.filterNotification(account, it.type) }
+                .sortedWith(
+                    compareBy({ it.id.length }, { it.id })
+                ) // oldest notifications first
 
-                    notificationService.show(account, notifications)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error while fetching notifications", e)
-                }
-            }
+            eventHub.dispatch(NewNotificationsEvent(account.accountId, notifications))
+
+            notificationService.show(account, notifications)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error while fetching notifications", e)
         }
     }
 

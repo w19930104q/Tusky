@@ -911,7 +911,11 @@ class MainActivity : BottomSheetActivity(), ActionButtonActivity, MenuProvider {
         forward: Intent?,
     ) = lifecycleScope.launch {
         cacheUpdater.stop()
-        accountManager.setActiveAccount(newSelectedId)
+        val switchedAccount = accountManager.switchToAccount(newSelectedId)
+        if (switchedAccount == null) {
+            Log.w(TAG, "Refusing to restart for unknown account id $newSelectedId")
+            return@launch
+        }
         val intent = Intent(this@MainActivity, MainActivity::class.java)
         if (forward != null) {
             intent.type = forward.type
