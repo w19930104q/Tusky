@@ -58,6 +58,8 @@ import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import retrofit2.HttpException
 import retrofit2.Response
 
@@ -82,6 +84,9 @@ class NetworkTimelineViewModel @Inject constructor(
 
     var currentSource: NetworkTimelinePagingSource? = null
 
+    /** Shared by the remote mediator, manual load-more and the paging source snapshot. */
+    internal val timelineOperationMutex = Mutex()
+
     val statusData: MutableList<StatusViewData> = mutableListOf()
 
     var nextKey: String? = null
@@ -93,12 +98,13 @@ class NetworkTimelineViewModel @Inject constructor(
         ),
         pagingSourceFactory = {
             NetworkTimelinePagingSource(
-                viewModel = this
+                viewModel = this,
+                operationMutex = timelineOperationMutex
             ).also { source ->
                 currentSource = source
             }
         },
-        remoteMediator = NetworkTimelineRemoteMediator(this)
+        remoteMediator = NetworkTimelineRemoteMediator(this, timelineOperationMutex)
     ).flow
         .map { pagingData ->
             pagingData.filter(Dispatchers.Default.asExecutor()) { statusViewData ->
@@ -196,87 +202,96 @@ class NetworkTimelineViewModel @Inject constructor(
 
     override fun loadMore(placeholderId: String) {
         viewModelScope.launch {
-            try {
-                val placeholderIndex =
-                    statusData.indexOfFirst { it is StatusViewData.LoadMore && it.id == placeholderId }
-                statusData[placeholderIndex] =
-                    StatusViewData.LoadMore(placeholderId, isLoading = true)
+            timelineOperationMutex.withLock {
+                try {
+                    val placeholderIndex =
+                        statusData.indexOfFirst { it is StatusViewData.LoadMore && it.id == placeholderId }
+                    if (placeholderIndex < 0) {
+                        // the placeholder is gone (e.g. a refresh replaced it), nothing to do
+                        Log.w("NetworkTimelineVM", "loadMore: placeholder $placeholderId not found")
+                        return@launch
+                    }
+                    statusData[placeholderIndex] =
+                        StatusViewData.LoadMore(placeholderId, isLoading = true)
 
-                val idAbovePlaceholder = statusData.getOrNull(placeholderIndex - 1)?.id
+                    val idAbovePlaceholder = statusData.getOrNull(placeholderIndex - 1)?.id
 
-                val statusResponse = fetchStatusesForKind(
-                    fromId = idAbovePlaceholder,
-                    uptoId = null,
-                    limit = 20
-                )
-
-                val statuses = statusResponse.body()
-                if (!statusResponse.isSuccessful || statuses == null) {
-                    loadMoreFailed(placeholderId, HttpException(statusResponse))
-                    return@launch
-                }
-
-                statusData.removeAt(placeholderIndex)
-
-                val activeAccount = accountManager.activeAccount!!
-                val data: MutableList<StatusViewData> = statuses.map { status ->
-                    status.toViewData(
-                        isShowingContent = status.shouldShowContent(activeAccount.alwaysShowSensitiveMedia, kind.toFilterKind()),
-                        isExpanded = activeAccount.alwaysOpenSpoiler,
-                        isCollapsed = true,
-                        filter = status.getApplicableFilter(kind.toFilterKind()),
+                    val statusResponse = fetchStatusesForKind(
+                        fromId = idAbovePlaceholder,
+                        uptoId = null,
+                        limit = 20
                     )
-                }.toMutableList()
 
-                if (statuses.isNotEmpty()) {
-                    val firstId = statuses.first().id
-                    val lastId = statuses.last().id
-                    val overlappedFrom = statusData.indexOfFirst {
-                        it.asStatusOrNull()?.id?.isLessThanOrEqual(firstId) ?: false
-                    }
-                    val overlappedTo = statusData.indexOfFirst {
-                        it.asStatusOrNull()?.id?.isLessThan(lastId) ?: false
+                    val statuses = statusResponse.body()
+                    if (!statusResponse.isSuccessful || statuses == null) {
+                        loadMoreFailed(placeholderId, HttpException(statusResponse))
+                        return@launch
                     }
 
-                    if (overlappedFrom < overlappedTo) {
-                        data.mapIndexed { i, status ->
-                            i to statusData.firstOrNull {
-                                it.asStatusOrNull()?.id == status.id
-                            }?.asStatusOrNull()
+                    statusData.removeAt(placeholderIndex)
+
+                    val activeAccount = accountManager.activeAccount!!
+                    val data: MutableList<StatusViewData> = statuses.map { status ->
+                        status.toViewData(
+                            isShowingContent = status.shouldShowContent(activeAccount.alwaysShowSensitiveMedia, kind.toFilterKind()),
+                            isExpanded = activeAccount.alwaysOpenSpoiler,
+                            isCollapsed = true,
+                            filter = status.getApplicableFilter(kind.toFilterKind()),
+                        )
+                    }.toMutableList()
+
+                    if (statuses.isNotEmpty()) {
+                        val firstId = statuses.first().id
+                        val lastId = statuses.last().id
+                        val overlappedFrom = statusData.indexOfFirst {
+                            it.asStatusOrNull()?.id?.isLessThanOrEqual(firstId) ?: false
                         }
-                            .filter { (_, oldStatus) -> oldStatus != null }
-                            .forEach { (i, oldStatus) ->
+                        val overlappedTo = statusData.indexOfFirst {
+                            it.asStatusOrNull()?.id?.isLessThan(lastId) ?: false
+                        }
+
+                        if (overlappedFrom < overlappedTo) {
+                            // index the cached statuses once so the loop below does not have to
+                            // scan the whole list for every new status (gets slow with big lists)
+                            val cachedStatuses: Map<String, StatusViewData.Concrete> = statusData
+                                .asSequence()
+                                .mapNotNull { it.asStatusOrNull() }
+                                .associateBy { it.id }
+
+                            data.forEachIndexed { i, status ->
+                                val oldStatus = cachedStatuses[status.id] ?: return@forEachIndexed
                                 data[i] = data[i].asStatusOrNull()!!
                                     .copy(
-                                        isShowingContent = oldStatus!!.isShowingContent,
+                                        isShowingContent = oldStatus.isShowingContent,
                                         isExpanded = oldStatus.isExpanded,
                                         isCollapsed = oldStatus.isCollapsed
                                     )
                             }
 
-                        statusData.removeAll { status ->
-                            when (status) {
-                                is StatusViewData.LoadMore -> lastId.isLessThan(status.id) && status.id.isLessThanOrEqual(
-                                    firstId
-                                )
+                            statusData.removeAll { status ->
+                                when (status) {
+                                    is StatusViewData.LoadMore -> lastId.isLessThanOrEqual(status.id) && status.id.isLessThanOrEqual(
+                                        firstId
+                                    )
 
-                                is StatusViewData.Concrete -> lastId.isLessThan(status.id) && status.id.isLessThanOrEqual(
-                                    firstId
-                                )
+                                    is StatusViewData.Concrete -> lastId.isLessThanOrEqual(status.id) && status.id.isLessThanOrEqual(
+                                        firstId
+                                    )
+                                }
                             }
+                        } else {
+                            data[data.size - 1] =
+                                StatusViewData.LoadMore(statuses.last().id, isLoading = false)
                         }
-                    } else {
-                        data[data.size - 1] =
-                            StatusViewData.LoadMore(statuses.last().id, isLoading = false)
                     }
-                }
 
-                statusData.addAll(placeholderIndex, data)
+                    statusData.addAll(placeholderIndex, data)
 
-                currentSource?.invalidate()
-            } catch (e: Exception) {
-                ifExpected(e) {
-                    loadMoreFailed(placeholderId, e)
+                    currentSource?.invalidate()
+                } catch (e: Exception) {
+                    ifExpected(e) {
+                        loadMoreFailed(placeholderId, e)
+                    }
                 }
             }
         }
@@ -287,6 +302,10 @@ class NetworkTimelineViewModel @Inject constructor(
 
         val index =
             statusData.indexOfFirst { it is StatusViewData.LoadMore && it.id == placeholderId }
+        if (index < 0) {
+            // the placeholder is gone (e.g. a refresh replaced it), nothing to do
+            return
+        }
         statusData[index] = StatusViewData.LoadMore(placeholderId, isLoading = false)
 
         currentSource?.invalidate()
@@ -309,9 +328,13 @@ class NetworkTimelineViewModel @Inject constructor(
     }
 
     override fun fullReload() {
-        nextKey = statusData.firstOrNull { it is StatusViewData.Concrete }?.asStatusOrNull()?.id
-        statusData.clear()
-        currentSource?.invalidate()
+        viewModelScope.launch {
+            timelineOperationMutex.withLock {
+                nextKey = statusData.firstOrNull { it is StatusViewData.Concrete }?.asStatusOrNull()?.id
+                statusData.clear()
+            }
+            currentSource?.invalidate()
+        }
     }
 
     override fun clearWarning(status: StatusViewData.Concrete) {
@@ -399,6 +422,10 @@ class NetworkTimelineViewModel @Inject constructor(
     private fun StatusViewData.Concrete.update() {
         val position =
             statusData.indexOfFirst { viewData -> viewData.asStatusOrNull()?.id == this.id }
+        if (position < 0) {
+            // the status is gone (e.g. a refresh removed it), nothing to update
+            return
+        }
         statusData[position] = this
         currentSource?.invalidate()
     }

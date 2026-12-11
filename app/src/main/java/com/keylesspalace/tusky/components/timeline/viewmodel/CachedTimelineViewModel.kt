@@ -53,6 +53,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import retrofit2.HttpException
 
 /**
@@ -77,6 +79,9 @@ class CachedTimelineViewModel @Inject constructor(
 
     private var currentPagingSource: PagingSource<Int, HomeTimelineData>? = null
 
+    /** Serializes remote reconciliation and manual load-more database operations. */
+    internal val timelineOperationMutex = Mutex()
+
     /** Map from status id to translation. */
     private val translations = MutableStateFlow(mapOf<String, TranslationViewData>())
 
@@ -85,7 +90,7 @@ class CachedTimelineViewModel @Inject constructor(
         config = PagingConfig(
             pageSize = LOAD_AT_ONCE
         ),
-        remoteMediator = CachedTimelineRemoteMediator(this, api, db),
+        remoteMediator = CachedTimelineRemoteMediator(this, api, db, timelineOperationMutex),
         pagingSourceFactory = {
             db.timelineDao().getHomeTimeline(accountId).also { newPagingSource ->
                 this.currentPagingSource = newPagingSource
@@ -145,109 +150,111 @@ class CachedTimelineViewModel @Inject constructor(
 
     override fun loadMore(placeholderId: String) {
         viewModelScope.launch {
-            try {
-                val timelineDao = db.timelineDao()
-                val statusDao = db.timelineStatusDao()
-                val accountDao = db.timelineAccountDao()
+            timelineOperationMutex.withLock {
+                try {
+                    val timelineDao = db.timelineDao()
+                    val statusDao = db.timelineStatusDao()
+                    val accountDao = db.timelineAccountDao()
 
-                timelineDao.insertHomeTimelineItem(
-                    LoadMorePlaceholder(placeholderId, loading = true).toEntity(tuskyAccountId = accountId)
-                )
-
-                val (idAbovePlaceholder, idBelowPlaceholder) = db.withTransaction {
-                    timelineDao.getIdAbove(accountId, placeholderId) to
-                        timelineDao.getIdBelow(accountId, placeholderId)
-                }
-                val response = when (readingOrder) {
-                    // Using minId, loads up to LOAD_AT_ONCE statuses with IDs immediately
-                    // after minId and no larger than maxId
-                    OLDEST_FIRST -> api.homeTimeline(
-                        maxId = idAbovePlaceholder,
-                        minId = idBelowPlaceholder,
-                        limit = LOAD_AT_ONCE
+                    timelineDao.insertHomeTimelineItem(
+                        LoadMorePlaceholder(placeholderId, loading = true).toEntity(tuskyAccountId = accountId)
                     )
-                    // Using sinceId, loads up to LOAD_AT_ONCE statuses immediately before
-                    // maxId, and no smaller than minId.
-                    NEWEST_FIRST -> api.homeTimeline(
-                        maxId = idAbovePlaceholder,
-                        sinceId = idBelowPlaceholder,
-                        limit = LOAD_AT_ONCE
-                    )
-                }
 
-                val statuses = response.body()
-                if (!response.isSuccessful || statuses == null) {
-                    loadMoreFailed(placeholderId, HttpException(response))
-                    return@launch
-                }
-
-                val account = activeAccountFlow.value
-                if (account == null) {
-                    return@launch
-                }
-
-                db.withTransaction {
-                    timelineDao.deleteHomeTimelineItem(accountId, placeholderId)
-
-                    val overlappedStatuses = if (statuses.isNotEmpty()) {
-                        timelineDao.deleteRange(
-                            accountId,
-                            statuses.last().id,
-                            statuses.first().id
+                    val (idAbovePlaceholder, idBelowPlaceholder) = db.withTransaction {
+                        timelineDao.getIdAbove(accountId, placeholderId) to
+                            timelineDao.getIdBelow(accountId, placeholderId)
+                    }
+                    val response = when (readingOrder) {
+                        // Using minId, loads up to LOAD_AT_ONCE statuses with IDs immediately
+                        // after minId and no larger than maxId
+                        OLDEST_FIRST -> api.homeTimeline(
+                            maxId = idAbovePlaceholder,
+                            minId = idBelowPlaceholder,
+                            limit = LOAD_AT_ONCE
                         )
-                    } else {
-                        0
+                        // Using sinceId, loads up to LOAD_AT_ONCE statuses immediately before
+                        // maxId, and no smaller than minId.
+                        NEWEST_FIRST -> api.homeTimeline(
+                            maxId = idAbovePlaceholder,
+                            sinceId = idBelowPlaceholder,
+                            limit = LOAD_AT_ONCE
+                        )
                     }
 
-                    for (status in statuses) {
-                        accountDao.insert(status.account.toEntity(accountId))
-                        status.reblog?.account?.toEntity(accountId)
-                            ?.let { rebloggedAccount ->
-                                accountDao.insert(rebloggedAccount)
-                            }
-                        statusDao.insert(
-                            status.actionableStatus.toEntity(
-                                tuskyAccountId = accountId,
-                                expanded = account.alwaysOpenSpoiler,
-                                contentShowing = status.shouldShowContent(account.alwaysShowSensitiveMedia, kind.toFilterKind()),
-                                contentCollapsed = true,
+                    val statuses = response.body()
+                    if (!response.isSuccessful || statuses == null) {
+                        loadMoreFailed(placeholderId, HttpException(response))
+                        return@launch
+                    }
+
+                    val account = activeAccountFlow.value
+                    if (account == null) {
+                        return@launch
+                    }
+
+                    db.withTransaction {
+                        timelineDao.deleteHomeTimelineItem(accountId, placeholderId)
+
+                        val overlappedStatuses = if (statuses.isNotEmpty()) {
+                            timelineDao.deleteRange(
+                                accountId,
+                                statuses.last().id,
+                                statuses.first().id
                             )
-                        )
-                        timelineDao.insertHomeTimelineItem(
-                            HomeTimelineEntity(
-                                tuskyAccountId = accountId,
-                                id = status.id,
-                                statusId = status.actionableId,
-                                reblogAccountId = if (status.reblog != null) {
-                                    status.account.id
-                                } else {
-                                    null
+                        } else {
+                            0
+                        }
+
+                        for (status in statuses) {
+                            accountDao.insert(status.account.toEntity(accountId))
+                            status.reblog?.account?.toEntity(accountId)
+                                ?.let { rebloggedAccount ->
+                                    accountDao.insert(rebloggedAccount)
                                 }
+                            statusDao.insert(
+                                status.actionableStatus.toEntity(
+                                    tuskyAccountId = accountId,
+                                    expanded = account.alwaysOpenSpoiler,
+                                    contentShowing = status.shouldShowContent(account.alwaysShowSensitiveMedia, kind.toFilterKind()),
+                                    contentCollapsed = true,
+                                )
                             )
-                        )
-                    }
+                            timelineDao.insertHomeTimelineItem(
+                                HomeTimelineEntity(
+                                    tuskyAccountId = accountId,
+                                    id = status.id,
+                                    statusId = status.actionableId,
+                                    reblogAccountId = if (status.reblog != null) {
+                                        status.account.id
+                                    } else {
+                                        null
+                                    }
+                                )
+                            )
+                        }
 
                     /* In case we loaded a whole page and there was no overlap with existing statuses,
                        we insert a placeholder because there might be even more unknown statuses */
-                    if (overlappedStatuses == 0 && statuses.size == LOAD_AT_ONCE) {
+                        if (overlappedStatuses == 0 && statuses.size == LOAD_AT_ONCE) {
                         /* This overrides the first/last of the newly loaded statuses with a placeholder
                            to guarantee the placeholder has an id that exists on the server as not all
                            servers handle client generated ids as expected */
-                        val idToConvert = when (readingOrder) {
-                            OLDEST_FIRST -> statuses.first().id
-                            NEWEST_FIRST -> statuses.last().id
+                            val idToConvert = when (readingOrder) {
+                                OLDEST_FIRST -> statuses.first().id
+                                NEWEST_FIRST -> statuses.last().id
+                            }
+                            timelineDao.insertHomeTimelineItem(
+                                LoadMorePlaceholder(
+                                    idToConvert,
+                                    loading = false
+                                ).toEntity(accountId)
+                            )
                         }
-                        timelineDao.insertHomeTimelineItem(
-                            LoadMorePlaceholder(
-                                idToConvert,
-                                loading = false
-                            ).toEntity(accountId)
-                        )
                     }
-                }
-            } catch (e: Exception) {
-                ifExpected(e) {
-                    loadMoreFailed(placeholderId, e)
+                } catch (e: Exception) {
+                    ifExpected(e) {
+                        loadMoreFailed(placeholderId, e)
+                    }
                 }
             }
         }
@@ -263,7 +270,9 @@ class CachedTimelineViewModel @Inject constructor(
     override fun fullReload() {
         viewModelScope.launch {
             val activeAccount = accountManager.activeAccount!!
-            db.timelineDao().removeAllHomeTimelineItems(activeAccount.id)
+            timelineOperationMutex.withLock {
+                db.timelineDao().removeAllHomeTimelineItems(activeAccount.id)
+            }
         }
     }
 

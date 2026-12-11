@@ -19,7 +19,9 @@ import com.keylesspalace.tusky.db.Converters
 import com.keylesspalace.tusky.db.entity.AccountEntity
 import com.keylesspalace.tusky.db.entity.HomeTimelineData
 import com.keylesspalace.tusky.di.NetworkModule
+import com.keylesspalace.tusky.entity.Status
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
@@ -32,6 +34,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.mock
@@ -497,6 +500,170 @@ class CachedTimelineRemoteMediatorTest {
                 fakeHomeTimelineData("8"),
                 fakeHomeTimelineData("7"),
                 fakeHomeTimelineData("5"),
+                fakeHomeTimelineData("3"),
+                fakeHomeTimelineData("2"),
+                fakeHomeTimelineData("1")
+            )
+        )
+    }
+
+    @Test
+    @ExperimentalPagingApi
+    fun `should remove statuses deleted on server that are above the refreshed range`() = runTest {
+        // the cached top status "3" was deleted on the server, the server only knows "2" and "1" anymore
+        val statusesAlreadyInDb = listOf(
+            fakeHomeTimelineData("3"),
+            fakeHomeTimelineData("2"),
+            fakeHomeTimelineData("1")
+        )
+
+        db.insert(statusesAlreadyInDb)
+
+        val remoteMediator = CachedTimelineRemoteMediator(
+            viewModel = mockViewModel(),
+            api = mock {
+                onBlocking { homeTimeline(limit = 20) } doReturn Response.success(
+                    listOf(
+                        fakeStatus("2"),
+                        fakeStatus("1")
+                    )
+                )
+                onBlocking { homeTimeline(maxId = "3", limit = 20) } doReturn Response.success(
+                    listOf(
+                        fakeStatus("2"),
+                        fakeStatus("1")
+                    )
+                )
+            },
+            db = db,
+        )
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statusesAlreadyInDb,
+                    prevKey = null,
+                    nextKey = 0
+                )
+            )
+        )
+
+        val result = remoteMediator.load(LoadType.REFRESH, state)
+
+        assertTrue(result is RemoteMediator.MediatorResult.Success)
+
+        db.assertTimeline(
+            listOf(
+                fakeHomeTimelineData("2"),
+                fakeHomeTimelineData("1")
+            )
+        )
+    }
+
+    @Test
+    @ExperimentalPagingApi
+    fun `should clear cached timeline when a later refresh returns no statuses`() = runTest {
+        val statusesAlreadyInDb = listOf(
+            fakeHomeTimelineData("3"),
+            fakeHomeTimelineData("2"),
+            fakeHomeTimelineData("1")
+        )
+
+        db.insert(statusesAlreadyInDb)
+
+        val mainRefreshCalls = AtomicInteger(0)
+        val remoteMediator = CachedTimelineRemoteMediator(
+            viewModel = mockViewModel(),
+            api = mock {
+                onBlocking { homeTimeline(maxId = "3", limit = 20) } doReturn Response.success(
+                    listOf(
+                        fakeStatus("3"),
+                        fakeStatus("2"),
+                        fakeStatus("1")
+                    )
+                )
+                onBlocking { homeTimeline(limit = 20) } doAnswer {
+                    if (mainRefreshCalls.getAndIncrement() == 0) {
+                        Response.success(
+                            listOf(
+                                fakeStatus("3"),
+                                fakeStatus("2"),
+                                fakeStatus("1")
+                            )
+                        )
+                    } else {
+                        Response.success(emptyList<Status>())
+                    }
+                }
+            },
+            db = db,
+        )
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statusesAlreadyInDb,
+                    prevKey = null,
+                    nextKey = 0
+                )
+            )
+        )
+
+        val firstRefresh = remoteMediator.load(LoadType.REFRESH, state)
+        assertTrue(firstRefresh is RemoteMediator.MediatorResult.Success)
+        db.assertTimeline(statusesAlreadyInDb)
+
+        val secondRefresh = remoteMediator.load(LoadType.REFRESH, state)
+        assertTrue(secondRefresh is RemoteMediator.MediatorResult.Success)
+        db.assertTimeline(emptyList())
+    }
+
+    @Test
+    @ExperimentalPagingApi
+    fun `should append statuses below a placeholder`() = runTest {
+        val statusesAlreadyInDb = listOf(
+            fakeHomeTimelineData("8"),
+            fakeHomeTimelineData("7"),
+            fakePlaceholderHomeTimelineData("5")
+        )
+
+        db.insert(statusesAlreadyInDb)
+
+        val remoteMediator = CachedTimelineRemoteMediator(
+            viewModel = mockViewModel(),
+            api = mock {
+                // the id of the placeholder must be used as maxId, it belongs to a
+                // status that exists on the server
+                onBlocking { homeTimeline(maxId = "5", limit = 20) } doReturn Response.success(
+                    listOf(
+                        fakeStatus("3"),
+                        fakeStatus("2"),
+                        fakeStatus("1")
+                    )
+                )
+            },
+            db = db,
+        )
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statusesAlreadyInDb,
+                    prevKey = null,
+                    nextKey = 0
+                )
+            )
+        )
+
+        val result = remoteMediator.load(LoadType.APPEND, state)
+
+        assertTrue(result is RemoteMediator.MediatorResult.Success)
+        assertEquals(false, (result as RemoteMediator.MediatorResult.Success).endOfPaginationReached)
+        db.assertTimeline(
+            listOf(
+                fakeHomeTimelineData("8"),
+                fakeHomeTimelineData("7"),
+                fakePlaceholderHomeTimelineData("5"),
                 fakeHomeTimelineData("3"),
                 fakeHomeTimelineData("2"),
                 fakeHomeTimelineData("1")

@@ -18,19 +18,24 @@ package com.keylesspalace.tusky.components.timeline.viewmodel
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import com.keylesspalace.tusky.viewdata.StatusViewData
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class NetworkTimelinePagingSource(
-    private val viewModel: NetworkTimelineViewModel
+    private val viewModel: NetworkTimelineViewModel,
+    private val operationMutex: Mutex = Mutex()
 ) : PagingSource<String, StatusViewData>() {
 
     override fun getRefreshKey(state: PagingState<String, StatusViewData>): String? = null
 
     override suspend fun load(params: LoadParams<String>): LoadResult<String, StatusViewData> {
-        return if (params is LoadParams.Refresh) {
-            val list = viewModel.statusData.toList()
-            LoadResult.Page(list, null, viewModel.nextKey)
-        } else {
-            LoadResult.Page(emptyList(), null, null)
+        return operationMutex.withLock {
+            if (params is LoadParams.Refresh) {
+                val list = viewModel.statusData.toList()
+                LoadResult.Page(list, null, viewModel.nextKey)
+            } else {
+                LoadResult.Page(emptyList(), null, null)
+            }
         }
     }
 }

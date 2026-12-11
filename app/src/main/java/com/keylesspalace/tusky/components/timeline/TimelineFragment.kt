@@ -137,6 +137,11 @@ class TimelineFragment :
     // The user can then scroll up to read the new statuses.
     private var statusIdBelowLoadMore: String? = null
 
+    /** Anchor used to keep the visible post at the same pixel position across a refresh. */
+    private var scrollAnchorId: String? = null
+    private var scrollAnchorOffset: Int = 0
+    private var restoreScrollAnchor: Boolean = false
+
     /** The user's preferred reading order */
     private lateinit var readingOrder: ReadingOrder
 
@@ -250,7 +255,7 @@ class TimelineFragment :
         adapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
             override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
                 val firstPos = (binding.recyclerView.layoutManager as LinearLayoutManager).findFirstCompletelyVisibleItemPosition()
-                if (firstPos == 0 && positionStart == 0 && adapter.itemCount != itemCount) {
+                if (firstPos == 0 && positionStart == 0 && adapter.itemCount != itemCount && !restoreScrollAnchor) {
                     binding.recyclerView.post {
                         if (getView() != null) {
                             if (isSwipeToRefreshEnabled) {
@@ -269,6 +274,19 @@ class TimelineFragment :
                 if (readingOrder == ReadingOrder.OLDEST_FIRST) {
                     updateReadingPositionForOldestFirst(adapter)
                 }
+                scheduleScrollAnchorRestore()
+            }
+
+            override fun onChanged() {
+                scheduleScrollAnchorRestore()
+            }
+
+            override fun onItemRangeChanged(positionStart: Int, itemCount: Int) {
+                scheduleScrollAnchorRestore()
+            }
+
+            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) {
+                scheduleScrollAnchorRestore()
             }
         })
 
@@ -324,6 +342,47 @@ class TimelineFragment :
 
             else -> false
         }
+    }
+
+    private fun captureScrollAnchor() {
+        val layoutManager = binding.recyclerView.layoutManager as? LinearLayoutManager ?: return
+        val position = layoutManager.findFirstVisibleItemPosition()
+        if (position == RecyclerView.NO_POSITION) return
+        val anchorView = layoutManager.findViewByPosition(position) ?: return
+        scrollAnchorId = adapter?.peek(position)?.id ?: return
+        scrollAnchorOffset = anchorView.top
+        restoreScrollAnchor = true
+    }
+
+    private fun scheduleScrollAnchorRestore() {
+        if (restoreScrollAnchor) {
+            restoreScrollAnchorPosition()
+        }
+    }
+
+    private fun restoreScrollAnchorPosition() {
+        if (!restoreScrollAnchor) return
+        val anchorId = scrollAnchorId
+        val currentAdapter = adapter
+        val layoutManager = binding.recyclerView.layoutManager as? LinearLayoutManager
+        if (anchorId == null || currentAdapter == null || layoutManager == null) {
+            resetScrollAnchor()
+            return
+        }
+
+        val anchorPosition = currentAdapter.snapshot().indexOfFirst { viewData ->
+            viewData?.id == anchorId
+        }
+        if (anchorPosition != RecyclerView.NO_POSITION) {
+            layoutManager.scrollToPositionWithOffset(anchorPosition, scrollAnchorOffset)
+        }
+        resetScrollAnchor()
+    }
+
+    private fun resetScrollAnchor() {
+        restoreScrollAnchor = false
+        scrollAnchorId = null
+        scrollAnchorOffset = 0
     }
 
     /**
@@ -388,6 +447,7 @@ class TimelineFragment :
     override fun onRefresh() {
         binding.statusView.hide()
 
+        captureScrollAnchor()
         adapter?.refresh()
     }
 
@@ -590,22 +650,25 @@ class TimelineFragment :
     }
 
     private fun handleStatusComposeEvent(adapter: TimelinePagingAdapter, status: Status) {
-        when (kind) {
+        val shouldRefresh = when (kind) {
             TimelineViewModel.Kind.HOME,
             TimelineViewModel.Kind.PUBLIC_FEDERATED,
             TimelineViewModel.Kind.PUBLIC_LOCAL,
-            TimelineViewModel.Kind.PUBLIC_TRENDING_STATUSES -> adapter.refresh()
+            TimelineViewModel.Kind.PUBLIC_TRENDING_STATUSES -> true
 
             TimelineViewModel.Kind.USER,
-            TimelineViewModel.Kind.USER_WITH_REPLIES -> if (status.account.id == viewModel.id) {
-                adapter.refresh()
-            }
+            TimelineViewModel.Kind.USER_WITH_REPLIES -> status.account.id == viewModel.id
 
             TimelineViewModel.Kind.TAG,
             TimelineViewModel.Kind.FAVOURITES,
             TimelineViewModel.Kind.LIST,
             TimelineViewModel.Kind.BOOKMARKS,
-            TimelineViewModel.Kind.USER_PINNED -> return
+            TimelineViewModel.Kind.USER_PINNED -> false
+        }
+
+        if (shouldRefresh) {
+            captureScrollAnchor()
+            adapter.refresh()
         }
     }
 

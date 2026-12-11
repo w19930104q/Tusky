@@ -466,6 +466,206 @@ class NetworkTimelineRemoteMediatorTest {
         assertEquals(newStatusData, statuses)
     }
 
+    @Test
+    @ExperimentalPagingApi
+    fun `should remove statuses deleted on server when refreshing`() = runTest {
+        // status "4" was deleted on the server
+        val statuses: MutableList<StatusViewData> = mutableListOf(
+            fakeStatusViewData("5"),
+            fakeStatusViewData("4"),
+            fakeStatusViewData("3"),
+            fakeStatusViewData("2"),
+            fakeStatusViewData("1")
+        )
+
+        val timelineViewModel: NetworkTimelineViewModel = mock {
+            on { accountManager } doReturn accountManager
+            on { activeAccountFlow } doReturn MutableStateFlow(account)
+            on { statusData } doReturn statuses
+            on { nextKey } doReturn "0"
+            on { kind } doReturn TimelineViewModel.Kind.PUBLIC_FEDERATED
+
+            onBlocking { fetchStatusesForKind(null, null, 20) } doReturn Response.success(
+                listOf(
+                    fakeStatus("5"),
+                    fakeStatus("3")
+                )
+            )
+        }
+
+        val remoteMediator = NetworkTimelineRemoteMediator(timelineViewModel)
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statuses,
+                    prevKey = null,
+                    nextKey = "0"
+                )
+            )
+        )
+
+        val result = remoteMediator.load(LoadType.REFRESH, state)
+
+        val newStatusData = mutableListOf(
+            fakeStatusViewData("5"),
+            fakeStatusViewData("3"),
+            fakeStatusViewData("2"),
+            fakeStatusViewData("1")
+        )
+
+        assertTrue(result is RemoteMediator.MediatorResult.Success)
+        assertEquals(newStatusData, statuses)
+    }
+
+    @Test
+    @ExperimentalPagingApi
+    fun `should replace placeholder when its status is fetched on refresh`() = runTest {
+        val statuses: MutableList<StatusViewData> = mutableListOf(
+            fakeStatusViewData("9"),
+            StatusViewData.LoadMore("8", false),
+            fakeStatusViewData("5")
+        )
+
+        val timelineViewModel: NetworkTimelineViewModel = mock {
+            on { accountManager } doReturn accountManager
+            on { activeAccountFlow } doReturn MutableStateFlow(account)
+            on { statusData } doReturn statuses
+            on { nextKey } doReturn "0"
+            on { kind } doReturn TimelineViewModel.Kind.PUBLIC_FEDERATED
+
+            onBlocking { fetchStatusesForKind(null, null, 20) } doReturn Response.success(
+                listOf(
+                    fakeStatus("9"),
+                    fakeStatus("8"),
+                    fakeStatus("7")
+                )
+            )
+        }
+
+        val remoteMediator = NetworkTimelineRemoteMediator(timelineViewModel)
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statuses,
+                    prevKey = null,
+                    nextKey = "0"
+                )
+            )
+        )
+
+        val result = remoteMediator.load(LoadType.REFRESH, state)
+
+        val newStatusData = mutableListOf(
+            fakeStatusViewData("9"),
+            fakeStatusViewData("8"),
+            fakeStatusViewData("7"),
+            fakeStatusViewData("5")
+        )
+
+        assertTrue(result is RemoteMediator.MediatorResult.Success)
+        assertEquals(newStatusData, statuses)
+    }
+
+    @Test
+    @ExperimentalPagingApi
+    fun `should clear statuses when refresh returns no statuses`() = runTest {
+        val statuses: MutableList<StatusViewData> = mutableListOf(
+            fakeStatusViewData("3"),
+            fakeStatusViewData("2"),
+            fakeStatusViewData("1")
+        )
+
+        val timelineViewModel: NetworkTimelineViewModel = mock {
+            on { accountManager } doReturn accountManager
+            on { activeAccountFlow } doReturn MutableStateFlow(account)
+            on { statusData } doReturn statuses
+            on { nextKey } doReturn "0"
+            on { kind } doReturn TimelineViewModel.Kind.PUBLIC_FEDERATED
+
+            onBlocking { fetchStatusesForKind(null, null, 20) } doReturn Response.success(
+                emptyList()
+            )
+        }
+
+        val remoteMediator = NetworkTimelineRemoteMediator(timelineViewModel)
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statuses,
+                    prevKey = null,
+                    nextKey = "0"
+                )
+            )
+        )
+
+        val result = remoteMediator.load(LoadType.REFRESH, state)
+
+        assertTrue(result is RemoteMediator.MediatorResult.Success)
+        assertTrue((result as RemoteMediator.MediatorResult.Success).endOfPaginationReached)
+        assertEquals(emptyList<StatusViewData>(), statuses)
+    }
+
+    @Test
+    @ExperimentalPagingApi
+    fun `should not insert duplicates when appending overlapping statuses`() = runTest {
+        // some servers return pages that overlap with already loaded statuses
+        val statuses: MutableList<StatusViewData> = mutableListOf(
+            fakeStatusViewData("5"),
+            fakeStatusViewData("4"),
+            fakeStatusViewData("3")
+        )
+
+        val timelineViewModel: NetworkTimelineViewModel = mock {
+            on { accountManager } doReturn accountManager
+            on { activeAccountFlow } doReturn MutableStateFlow(account)
+            on { statusData } doReturn statuses
+            on { nextKey } doReturn "3"
+            on { kind } doReturn TimelineViewModel.Kind.PUBLIC_FEDERATED
+
+            onBlocking { fetchStatusesForKind("3", null, 20) } doReturn Response.success(
+                listOf(
+                    fakeStatus("3"),
+                    fakeStatus("2"),
+                    fakeStatus("1")
+                ),
+                Headers.headersOf(
+                    "Link",
+                    "<https://mastodon.example/api/v1/timelines/public?limit=20&max_id=0>; rel=\"next\""
+                )
+            )
+        }
+
+        val remoteMediator = NetworkTimelineRemoteMediator(timelineViewModel)
+
+        val state = state(
+            listOf(
+                PagingSource.LoadResult.Page(
+                    data = statuses,
+                    prevKey = null,
+                    nextKey = "3"
+                )
+            )
+        )
+
+        val result = remoteMediator.load(LoadType.APPEND, state)
+
+        val newStatusData = mutableListOf(
+            fakeStatusViewData("5"),
+            fakeStatusViewData("4"),
+            fakeStatusViewData("3"),
+            fakeStatusViewData("2"),
+            fakeStatusViewData("1")
+        )
+
+        verify(timelineViewModel).nextKey = "0"
+        assertTrue(result is RemoteMediator.MediatorResult.Success)
+        assertEquals(false, (result as RemoteMediator.MediatorResult.Success).endOfPaginationReached)
+        assertEquals(newStatusData, statuses)
+    }
+
     private fun state(pages: List<PagingSource.LoadResult.Page<String, StatusViewData>> = emptyList()) = PagingState(
         pages = pages,
         anchorPosition = null,
