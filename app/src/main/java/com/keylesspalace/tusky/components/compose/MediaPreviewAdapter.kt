@@ -34,7 +34,8 @@ class MediaPreviewAdapter(
     private val onAddCaption: (ComposeViewModel.QueuedMedia) -> Unit,
     private val onAddFocus: (ComposeViewModel.QueuedMedia) -> Unit,
     private val onEditImage: (ComposeViewModel.QueuedMedia) -> Unit,
-    private val onRemove: (ComposeViewModel.QueuedMedia) -> Unit
+    private val onRemove: (ComposeViewModel.QueuedMedia) -> Unit,
+    private val onRetry: (ComposeViewModel.QueuedMedia) -> Unit
 ) : ListAdapter<ComposeViewModel.QueuedMedia, MediaPreviewAdapter.PreviewViewHolder>(
     object : DiffUtil.ItemCallback<ComposeViewModel.QueuedMedia>() {
         override fun areItemsTheSame(
@@ -55,7 +56,11 @@ class MediaPreviewAdapter(
         val addFocusId = 2
         val editImageId = 3
         val removeId = 4
+        val retryId = 5
 
+        if (item.state == ComposeViewModel.QueuedMedia.State.ERROR) {
+            popup.menu.add(0, retryId, 0, R.string.action_retry)
+        }
         popup.menu.add(0, addCaptionId, 0, R.string.action_set_caption)
         if (item.type == ComposeViewModel.QueuedMedia.Type.IMAGE) {
             popup.menu.add(0, addFocusId, 0, R.string.action_set_focus)
@@ -71,6 +76,7 @@ class MediaPreviewAdapter(
                 addFocusId -> onAddFocus(item)
                 editImageId -> onEditImage(item)
                 removeId -> onRemove(item)
+                retryId -> onRetry(item)
             }
             true
         }
@@ -88,6 +94,12 @@ class MediaPreviewAdapter(
         val item = getItem(position)
         holder.progressImageView.setChecked(!item.description.isNullOrEmpty())
         holder.progressImageView.setProgress(item.uploadPercent)
+        holder.progressImageView.setFailed(item.state == ComposeViewModel.QueuedMedia.State.ERROR)
+        holder.progressImageView.contentDescription = if (item.state == ComposeViewModel.QueuedMedia.State.ERROR) {
+            holder.itemView.context.getString(R.string.media_upload_failed_content_description)
+        } else {
+            item.description ?: holder.itemView.context.getString(R.string.action_view_media)
+        }
         if (item.type == ComposeViewModel.QueuedMedia.Type.AUDIO) {
             // TODO: Fancy waveform display?
             holder.progressImageView.setImageResource(R.drawable.audio_file_preview)
@@ -115,7 +127,15 @@ class MediaPreviewAdapter(
         }
 
         holder.progressImageView.setOnClickListener {
+            if (item.state == ComposeViewModel.QueuedMedia.State.ERROR) {
+                onRetry(item)
+            } else {
+                onMediaClick(item, holder.progressImageView)
+            }
+        }
+        holder.progressImageView.setOnLongClickListener {
             onMediaClick(item, holder.progressImageView)
+            true
         }
     }
 

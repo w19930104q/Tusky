@@ -54,6 +54,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okio.buffer
@@ -101,6 +103,7 @@ class MediaUploader @Inject constructor(
         private const val TAG = "MediaUploader"
         private val uploads = mutableMapOf<Int, UploadData>()
         private var mostRecentId: Int = 0
+        private val imageProcessingMutex = Mutex()
     }
 
     fun getNewLocalMediaId(): Int {
@@ -123,13 +126,20 @@ class MediaUploader @Inject constructor(
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun uploadMedia(media: QueuedMedia, instanceInfo: InstanceInfo): Flow<UploadEvent> {
+        uploads[media.localId]?.scope?.cancel()
         val uploadScope = CoroutineScope(Dispatchers.IO)
         val uploadFlow = flow {
-            if (shouldResizeMedia(media, instanceInfo)) {
-                emit(downsize(media, instanceInfo))
-            } else {
-                emit(media)
+            // Four high-resolution picks can reach here together. Decoding and re-encoding
+            // images is the large native/heap allocation in this path; serialize that phase
+            // so concurrent uploads cannot keep several full-resolution bitmaps alive.
+            val preparedMedia = imageProcessingMutex.withLock {
+                if (shouldResizeMedia(media, instanceInfo)) {
+                    downsize(media, instanceInfo)
+                } else {
+                    media
+                }
             }
+            emit(preparedMedia)
         }
             .flatMapLatest { upload(it) }
             .catch { exception ->

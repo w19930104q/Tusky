@@ -20,7 +20,7 @@ import android.graphics.Bitmap
 import android.graphics.Bitmap.CompressFormat
 import android.graphics.BitmapFactory
 import android.net.Uri
-import com.keylesspalace.tusky.util.calculateInSampleSize
+import com.keylesspalace.tusky.util.calculateBoundedInSampleSize
 import com.keylesspalace.tusky.util.closeQuietly
 import com.keylesspalace.tusky.util.getImageOrientation
 import com.keylesspalace.tusky.util.reorientBitmap
@@ -46,55 +46,94 @@ fun downsizeImage(
     } catch (e: FileNotFoundException) {
         return false
     }
-    // Initially, just get the image dimensions.
-    val options = BitmapFactory.Options()
-    options.inJustDecodeBounds = true
-    BitmapFactory.decodeStream(decodeBoundsInputStream, null, options)
+
+    val boundsOptions = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    BitmapFactory.decodeStream(decodeBoundsInputStream, null, boundsOptions)
     decodeBoundsInputStream.closeQuietly()
-    // Get EXIF data, for orientation info.
+
+    val originalWidth = boundsOptions.outWidth
+    val originalHeight = boundsOptions.outHeight
+    if (originalWidth <= 0 || originalHeight <= 0) {
+        return false
+    }
+
     val orientation = getImageOrientation(uri, contentResolver)
-    /* Unfortunately, there isn't a determined worst case compression ratio for image
-     * formats. So, the only way to tell if they're too big is to compress them and
-     * test, and keep trying at smaller sizes. The initial estimate should be good for
-     * many cases, so it should only iterate once, but the loop is used to be absolutely
-     * sure it gets downsized to below the limit. */
-    var scaledImageSize = 1024
+
+    /* Compression ratios vary by image content, so verify the output size and decode at a
+     * smaller bound when necessary. The bounded sample size keeps one decoded bitmap small
+     * enough that processing four images one at a time stays well below the memory budget. */
+    var maxDecodedDimension = MAX_DECODED_DIMENSION
     do {
         val outputStream = try {
             FileOutputStream(tempFile)
         } catch (e: FileNotFoundException) {
             return false
         }
+
         val decodeBitmapInputStream = try {
-            contentResolver.openInputStream(uri) ?: return false
+            contentResolver.openInputStream(uri) ?: run {
+                outputStream.closeQuietly()
+                return false
+            }
         } catch (e: FileNotFoundException) {
+            outputStream.closeQuietly()
             return false
         }
-        options.inSampleSize = calculateInSampleSize(options, scaledImageSize, scaledImageSize)
-        options.inJustDecodeBounds = false
-        val scaledBitmap: Bitmap = try {
-            BitmapFactory.decodeStream(decodeBitmapInputStream, null, options)
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = calculateBoundedInSampleSize(
+                originalWidth,
+                originalHeight,
+                maxDecodedDimension
+            )
+            inJustDecodeBounds = false
+        }
+
+        val scaledBitmap: Bitmap? = try {
+            BitmapFactory.decodeStream(decodeBitmapInputStream, null, decodeOptions)
         } catch (error: OutOfMemoryError) {
+            outputStream.closeQuietly()
             return false
         } finally {
             decodeBitmapInputStream.closeQuietly()
-        } ?: return false
+        }
+
+        if (scaledBitmap == null) {
+            outputStream.closeQuietly()
+            return false
+        }
 
         val reorientedBitmap = reorientBitmap(scaledBitmap, orientation)
         if (reorientedBitmap == null) {
             scaledBitmap.recycle()
+            outputStream.closeQuietly()
             return false
         }
-        /* Retain transparency if there is any by encoding as png */
+
+        // Retain transparency if there is any by encoding as PNG.
         val format: CompressFormat = if (!reorientedBitmap.hasAlpha()) {
             CompressFormat.JPEG
         } else {
             CompressFormat.PNG
         }
-        reorientedBitmap.compress(format, 85, outputStream)
+
+        val compressed = outputStream.use { output ->
+            reorientedBitmap.compress(format, COMPRESSION_QUALITY, output)
+        }
         reorientedBitmap.recycle()
-        scaledImageSize /= 2
-    } while (tempFile.length() > sizeLimit)
+
+        if (!compressed) {
+            return false
+        }
+
+        maxDecodedDimension /= 2
+    } while (tempFile.length() > sizeLimit && maxDecodedDimension >= MIN_DECODED_DIMENSION)
 
     return true
 }
+
+private const val MAX_DECODED_DIMENSION = 1600
+private const val MIN_DECODED_DIMENSION = 256
+private const val COMPRESSION_QUALITY = 85

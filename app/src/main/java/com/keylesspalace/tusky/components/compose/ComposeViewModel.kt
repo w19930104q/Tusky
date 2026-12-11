@@ -179,6 +179,12 @@ class ComposeViewModel @Inject constructor(
             }
         }
 
+        startMediaUpload(mediaItem)
+        updateCloseConfirmation()
+        return mediaItem
+    }
+
+    private fun startMediaUpload(mediaItem: QueuedMedia) {
         viewModelScope.launch {
             mediaUploader
                 .uploadMedia(mediaItem, instanceInfo.first())
@@ -193,31 +199,71 @@ class ComposeViewModel @Inject constructor(
                             item.copy(
                                 id = event.mediaId,
                                 uploadPercent = -1,
+                                errorMessage = null,
                                 state = if (event.processed) {
                                     QueuedMedia.State.PROCESSED
                                 } else {
                                     QueuedMedia.State.UNPROCESSED
                                 }
                             )
+
                         is UploadEvent.ErrorEvent -> {
-                            _media.update { mediaList -> mediaList.filter { it.localId != mediaItem.localId } }
+                            _media.update { mediaList ->
+                                mediaList.map { queuedMedia ->
+                                    if (queuedMedia.localId == mediaItem.localId) {
+                                        queuedMedia.copy(
+                                            state = QueuedMedia.State.ERROR,
+                                            uploadPercent = -1,
+                                            errorMessage = event.error.message
+                                        )
+                                    } else {
+                                        queuedMedia
+                                    }
+                                }
+                            }
                             _uploadError.emit(event.error)
                             return@collect
                         }
                     }
                     _media.update { mediaList ->
-                        mediaList.map { mediaItem ->
-                            if (mediaItem.localId == newMediaItem.localId) {
+                        mediaList.map { queuedMedia ->
+                            if (queuedMedia.localId == newMediaItem.localId) {
                                 newMediaItem
                             } else {
-                                mediaItem
+                                queuedMedia
                             }
                         }
                     }
                 }
         }
+    }
+
+    fun retryMedia(item: QueuedMedia) {
+        retryMedia(item.localId)
+    }
+
+    fun retryMedia(localId: Int) {
+        val currentItem = _media.value.firstOrNull { it.localId == localId } ?: return
+        if (currentItem.state == QueuedMedia.State.UPLOADING) {
+            return
+        }
+
+        val retryingItem = currentItem.copy(
+            state = QueuedMedia.State.UPLOADING,
+            uploadPercent = 0,
+            id = null,
+            errorMessage = null
+        )
+        updateMediaItem(localId) { retryingItem }
+        mediaUploader.cancelUploadScope(localId)
+        startMediaUpload(retryingItem)
         updateCloseConfirmation()
-        return mediaItem
+    }
+
+    fun retryAllFailedMedia() {
+        _media.value
+            .filter { it.state == QueuedMedia.State.ERROR }
+            .forEach { retryMedia(it.localId) }
     }
 
     fun changeStatusVisibility(visibility: Status.Visibility) {
@@ -590,7 +636,8 @@ class ComposeViewModel @Inject constructor(
         val id: String? = null,
         val description: String? = null,
         val focus: Attachment.Focus? = null,
-        val state: State
+        val state: State,
+        val errorMessage: String? = null
     ) {
         enum class Type {
             IMAGE,
@@ -601,7 +648,8 @@ class ComposeViewModel @Inject constructor(
             UPLOADING,
             UNPROCESSED,
             PROCESSED,
-            PUBLISHED
+            PUBLISHED,
+            ERROR
         }
     }
 

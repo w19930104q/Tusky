@@ -101,6 +101,21 @@ fun calculateInSampleSize(options: BitmapFactory.Options, reqWidth: Int, reqHeig
     return inSampleSize
 }
 
+/**
+ * Returns the largest power-of-two sample size that keeps the decoded bitmap's largest
+ * dimension at or below [maxDimension]. Unlike [calculateInSampleSize], this uses the actual
+ * decoded dimensions rather than the half-dimension approximation used by the legacy decoder
+ * loop.
+ */
+fun calculateBoundedInSampleSize(width: Int, height: Int, maxDimension: Int): Int {
+    var inSampleSize = 1
+    val largestDimension = maxOf(width, height)
+    while (largestDimension / inSampleSize > maxDimension) {
+        inSampleSize *= 2
+    }
+    return inSampleSize
+}
+
 fun reorientBitmap(bitmap: Bitmap?, orientation: Int): Bitmap? {
     val matrix = Matrix()
     when (orientation) {

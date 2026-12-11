@@ -292,7 +292,8 @@ class ComposeActivity :
                 // TODO this is inconsistent to CaptionDialog (device rotation)?
             },
             onEditImage = this::editImageInQueue,
-            onRemove = this::removeMediaFromQueue
+            onRemove = this::removeMediaFromQueue,
+            onRetry = { item -> viewModel.retryMedia(item.localId) }
         )
         binding.composeMediaPreviewBar.layoutManager =
             LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
@@ -583,7 +584,14 @@ class ComposeActivity :
                         throwable.message
                     )
                 }
-                displayTransientMessage(errorString)
+                val hasFailedMedia = viewModel.media.value.any {
+                    it.state == ComposeViewModel.QueuedMedia.State.ERROR
+                }
+                displayTransientMessage(
+                    message = errorString,
+                    actionLabel = if (hasFailedMedia) getString(R.string.action_retry) else null,
+                    action = { viewModel.retryAllFailedMedia() }
+                )
             }
         }
 
@@ -785,11 +793,18 @@ class ComposeActivity :
         super.onSaveInstanceState(outState)
     }
 
-    private fun displayTransientMessage(message: String) {
+    private fun displayTransientMessage(
+        message: String,
+        actionLabel: String? = null,
+        action: (() -> Unit)? = null
+    ) {
         val bar = Snackbar.make(binding.activityCompose, message, Snackbar.LENGTH_LONG)
         // necessary so snackbar is shown over everything
         bar.view.elevation = resources.getDimension(R.dimen.compose_activity_snackbar_elevation)
         bar.setAnchorView(R.id.composeBottomBar)
+        if (actionLabel != null && action != null) {
+            bar.setAction(actionLabel) { action() }
+        }
         bar.show()
     }
     private fun displayTransientMessage(@StringRes stringId: Int) {
@@ -1093,6 +1108,14 @@ class ComposeActivity :
     }
 
     private fun sendStatus() {
+        if (viewModel.media.value.any {
+                it.state == ComposeViewModel.QueuedMedia.State.ERROR
+            }
+        ) {
+            displayTransientMessage(R.string.error_media_upload_retry_required)
+            return
+        }
+
         enableButtons(false, viewModel.editing)
         val contentText = binding.composeEditField.text.toString()
         var spoilerText = ""

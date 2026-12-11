@@ -21,6 +21,7 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.util.AttributeSet
 import androidx.appcompat.content.res.AppCompatResources
 import at.connyduck.sparkbutton.helpers.Utils
@@ -36,6 +37,7 @@ class ProgressImageView
     defStyleAttr: Int = 0
 ) : MediaPreviewImageView(context, attrs, defStyleAttr) {
     private var progress = -1
+    private var failed = false
     private val progressRect = RectF()
     private val biggerRect = RectF()
     private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -54,14 +56,32 @@ class ProgressImageView
         context,
         R.drawable.ic_spellcheck_24dp
     )!!
+    private val retryDrawable: Drawable? = AppCompatResources.getDrawable(
+        context,
+        R.drawable.ic_retry_24dp
+    )?.mutate()
+    private val failurePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(170, 24, 24, 24)
+        style = Paint.Style.FILL
+    }
     private val circleRadius = Utils.dpToPx(context, 14)
     private val circleMargin = Utils.dpToPx(context, 14)
+    private val retryIconSize = Utils.dpToPx(context, 30)
 
     fun setProgress(progress: Int) {
         this.progress = progress
         if (progress != -1) {
             setColorFilter(Color.rgb(123, 123, 123), PorterDuff.Mode.MULTIPLY)
         } else {
+            clearColorFilter()
+        }
+        invalidate()
+    }
+
+    fun setFailed(failed: Boolean) {
+        this.failed = failed
+        if (failed) {
+            progress = -1
             clearColorFilter()
         }
         invalidate()
@@ -77,20 +97,35 @@ class ProgressImageView
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val angle = progress / 100f * 360 - 90
-        val halfWidth = width / 2f
-        val halfHeight = height / 2f
-        progressRect[halfWidth * 0.75f, halfHeight * 0.75f, halfWidth * 1.25f] = halfHeight * 1.25f
-        biggerRect.set(progressRect)
-        val margin = 8
-        biggerRect[progressRect.left - margin, progressRect.top - margin, progressRect.right + margin] =
-            progressRect.bottom + margin
-        canvas.saveLayer(biggerRect, null)
-        if (progress != -1) {
-            canvas.drawOval(progressRect, circlePaint)
-            canvas.drawArc(biggerRect, angle, 360 - angle - 90, true, clearPaint)
+        if (failed) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), failurePaint)
+            retryDrawable?.let { drawable ->
+                val left = (width - retryIconSize) / 2f
+                val top = (height - retryIconSize) / 2f
+                drawable.setBounds(
+                    left.toInt(),
+                    top.toInt(),
+                    (left + retryIconSize).toInt(),
+                    (top + retryIconSize).toInt()
+                )
+                drawable.draw(canvas)
+            }
+        } else {
+            val angle = progress / 100f * 360 - 90
+            val halfWidth = width / 2f
+            val halfHeight = height / 2f
+            progressRect[halfWidth * 0.75f, halfHeight * 0.75f, halfWidth * 1.25f] = halfHeight * 1.25f
+            biggerRect.set(progressRect)
+            val margin = 8
+            biggerRect[progressRect.left - margin, progressRect.top - margin, progressRect.right + margin] =
+                progressRect.bottom + margin
+            canvas.saveLayer(biggerRect, null)
+            if (progress != -1) {
+                canvas.drawOval(progressRect, circlePaint)
+                canvas.drawArc(biggerRect, angle, 360 - angle - 90, true, clearPaint)
+            }
+            canvas.restore()
         }
-        canvas.restore()
         val circleY = height - circleMargin - circleRadius / 2
         val circleX = width - circleMargin - circleRadius / 2
         canvas.drawCircle(circleX.toFloat(), circleY.toFloat(), circleRadius.toFloat(), markBgPaint)
