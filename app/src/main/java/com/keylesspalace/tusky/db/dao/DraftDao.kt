@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.Flow
 interface DraftDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertOrReplace(draft: DraftEntity)
+    suspend fun insertOrReplace(draft: DraftEntity): Long
 
     @Query("SELECT * FROM DraftEntity WHERE accountId = :accountId ORDER BY id ASC")
     fun draftsPagingSource(accountId: Long): PagingSource<Int, DraftEntity>
@@ -43,9 +43,9 @@ interface DraftDao {
     @Query("SELECT * FROM DraftEntity WHERE accountId = :accountId")
     suspend fun loadDrafts(accountId: Long): List<DraftEntity>
 
-    @Query("DELETE FROM DraftEntity WHERE id = :id")
-    suspend fun delete(id: Int)
+    @Query("DELETE FROM DraftEntity WHERE id = :id AND accountId = :accountId")
+    suspend fun delete(id: Int, accountId: Long): Int
 
-    @Query("SELECT * FROM DraftEntity WHERE id = :id")
-    suspend fun find(id: Int): DraftEntity?
+    @Query("SELECT * FROM DraftEntity WHERE id = :id AND accountId = :accountId")
+    suspend fun find(id: Int, accountId: Long): DraftEntity?
 }

@@ -56,7 +56,8 @@ class DraftsViewModel @Inject constructor(
         // this does not immediately delete media files to avoid unnecessary file operations
         // in case the user decides to restore the draft
         viewModelScope.launch {
-            database.draftDao().delete(draft.id)
+            val accountId = accountManager.activeAccount?.id ?: return@launch
+            database.draftDao().delete(draft.id, accountId)
             deletedDrafts.add(draft)
         }
     }

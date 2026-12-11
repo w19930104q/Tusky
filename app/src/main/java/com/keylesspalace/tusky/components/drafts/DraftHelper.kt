@@ -29,6 +29,7 @@ import com.keylesspalace.tusky.entity.Attachment
 import com.keylesspalace.tusky.entity.NewPoll
 import com.keylesspalace.tusky.entity.Status
 import com.keylesspalace.tusky.util.copyToFile
+import com.keylesspalace.tusky.util.randomAlphanumericString
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
@@ -37,6 +38,8 @@ import java.util.Date
 import java.util.Locale
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -50,6 +53,7 @@ class DraftHelper @Inject constructor(
 ) {
 
     private val draftDao = db.draftDao()
+    private val saveMutex = Mutex()
 
     suspend fun saveDraft(
         draftId: Int,
@@ -68,7 +72,47 @@ class DraftHelper @Inject constructor(
         scheduledAt: String?,
         language: String?,
         statusId: String?
-    ) = withContext(Dispatchers.IO) {
+    ): Int = saveMutex.withLock {
+        withContext(Dispatchers.IO) {
+            saveDraftLocked(
+                draftId = draftId,
+                accountId = accountId,
+                inReplyToId = inReplyToId,
+                content = content,
+                contentWarning = contentWarning,
+                sensitive = sensitive,
+                visibility = visibility,
+                mediaUris = mediaUris,
+                mediaDescriptions = mediaDescriptions,
+                mediaFocus = mediaFocus,
+                poll = poll,
+                failedToSend = failedToSend,
+                failedToSendAlert = failedToSendAlert,
+                scheduledAt = scheduledAt,
+                language = language,
+                statusId = statusId
+            )
+        }
+    }
+
+    private suspend fun saveDraftLocked(
+        draftId: Int,
+        accountId: Long,
+        inReplyToId: String?,
+        content: String?,
+        contentWarning: String?,
+        sensitive: Boolean,
+        visibility: Status.Visibility,
+        mediaUris: List<String>,
+        mediaDescriptions: List<String?>,
+        mediaFocus: List<Attachment.Focus?>,
+        poll: NewPoll?,
+        failedToSend: Boolean,
+        failedToSendAlert: Boolean,
+        scheduledAt: String?,
+        language: String?,
+        statusId: String?
+    ): Int {
         val externalFilesDir = context.getExternalFilesDir("Tusky")
 
         if (externalFilesDir == null || !(externalFilesDir.exists())) {
@@ -76,10 +120,10 @@ class DraftHelper @Inject constructor(
             throw Exception()
         }
 
-        val draftDirectory = File(externalFilesDir, "Drafts")
+        val draftDirectory = File(externalFilesDir, "Drafts/$accountId")
 
         if (!draftDirectory.exists()) {
-            draftDirectory.mkdir()
+            draftDirectory.mkdirs()
         }
 
         val uris = mediaUris.map { uriString ->
@@ -91,6 +135,7 @@ class DraftHelper @Inject constructor(
                 uri.copyToFolder(draftDirectory, index)
             }
         }
+        check(uris.size == mediaUris.size) { "Could not save all draft media attachments" }
 
         val types = uris.map { uri ->
             val mimeType = context.contentResolver.getType(uri)
@@ -132,19 +177,20 @@ class DraftHelper @Inject constructor(
             statusId = statusId
         )
 
-        draftDao.insertOrReplace(draft)
+        val savedDraftId = draftDao.insertOrReplace(draft).toInt()
         Log.d("DraftHelper", "saved draft to db")
+        return savedDraftId
     }
 
-    suspend fun deleteDraftAndAttachments(draftId: Int) {
-        draftDao.find(draftId)?.let { draft ->
+    suspend fun deleteDraftAndAttachments(draftId: Int, accountId: Long) {
+        draftDao.find(draftId, accountId)?.let { draft ->
             deleteDraftAndAttachments(draft)
         }
     }
 
     private suspend fun deleteDraftAndAttachments(draft: DraftEntity) {
         deleteAttachments(draft)
-        draftDao.delete(draft.id)
+        draftDao.delete(draft.id, draft.accountId)
     }
 
     suspend fun deleteAllDraftsAndAttachmentsForAccount(accountId: Long) {
@@ -163,7 +209,7 @@ class DraftHelper @Inject constructor(
 
     private fun Uri.isInFolder(folder: File): Boolean {
         val filePath = path ?: return true
-        return File(filePath).parentFile == folder
+        return lastPathSegment?.let { filePath.endsWith("/${folder.name}/$it") } == true
     }
 
     private fun Uri.copyToFolder(folder: File, index: Int): Uri? {
@@ -178,7 +224,7 @@ class DraftHelper @Inject constructor(
             map.getExtensionFromMimeType(mimeType)
         }
 
-        val filename = "Tusky_Draft_Media_${timeStamp}_$index.$fileExtension"
+        val filename = "Tusky_Draft_Media_${timeStamp}_${index}_${randomAlphanumericString(8)}.$fileExtension"
         val file = File(folder, filename)
 
         if (scheme == "https") {
@@ -198,7 +244,10 @@ class DraftHelper @Inject constructor(
                 return null
             }
         } else {
-            this.copyToFile(contentResolver, file)
+            if (!this.copyToFile(contentResolver, file)) {
+                Log.w("DraftHelper", "failed to save media")
+                return null
+            }
         }
         return FileProvider.getUriForFile(
             context,

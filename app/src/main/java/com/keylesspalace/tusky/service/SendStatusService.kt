@@ -283,7 +283,7 @@ class SendStatusService : Service() {
                 statusesToSend.remove(statusId)
                 // If the status was loaded from a draft, delete the draft and associated media files.
                 if (statusToSend.draftId != 0) {
-                    draftHelper.deleteDraftAndAttachments(statusToSend.draftId)
+                    draftHelper.deleteDraftAndAttachments(statusToSend.draftId, statusToSend.accountId)
                 }
 
                 mediaUploader.cancelUploadScope(*statusToSend.media.map { it.localId }.toIntArray())
@@ -385,7 +385,7 @@ class SendStatusService : Service() {
     }
 
     private suspend fun saveStatusToDrafts(status: StatusToSend, failedToSendAlert: Boolean) {
-        draftHelper.saveDraft(
+        val draftId = draftHelper.saveDraft(
             draftId = status.draftId,
             accountId = status.accountId,
             inReplyToId = status.inReplyToId,
@@ -403,6 +403,7 @@ class SendStatusService : Service() {
             language = status.language,
             statusId = status.statusId
         )
+        status.draftId = draftId
     }
 
     private fun cancelSendingIntent(statusId: Int): PendingIntent {
@@ -497,7 +498,7 @@ data class StatusToSend(
     val replyingStatusContent: String?,
     val replyingStatusAuthorUsername: String?,
     val accountId: Long,
-    val draftId: Int,
+    var draftId: Int,
     val idempotencyKey: String,
     var retries: Int,
     val language: String?,

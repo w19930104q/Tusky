@@ -40,8 +40,10 @@ import com.keylesspalace.tusky.util.randomAlphanumericString
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -50,11 +52,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @HiltViewModel
 class ComposeViewModel @Inject constructor(
@@ -80,6 +85,14 @@ class ComposeViewModel @Inject constructor(
     private var contentWarningStateChanged: Boolean = false
     private var modifiedInitialState: Boolean = false
     private var hasScheduledTimeChanged: Boolean = false
+    private var setupComplete = false
+    private val autoSaveEvents = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    private val draftSaveMutex = Mutex()
+    private var autoSaveJob: Job? = null
+    private var draftDeleteRequested = false
 
     private var currentContent: String? = ""
     private var currentContentWarning: String? = ""
@@ -124,7 +137,20 @@ class ComposeViewModel @Inject constructor(
     // Used in ComposeActivity to pass state to result function when cropImage contract inflight
     var cropImageItemOld: QueuedMedia? = null
 
-    private var setupComplete = false
+    init {
+        viewModelScope.launch {
+            autoSaveEvents
+                .debounce(AUTO_SAVE_DEBOUNCE_MILLIS)
+                .collect {
+                    autoSaveJob = viewModelScope.launch {
+                        persistCurrentDraft(
+                            content = currentContent.orEmpty(),
+                            contentWarning = currentContentWarning.orEmpty()
+                        )
+                    }
+                }
+        }
+    }
 
     fun pickMedia(uri: Uri) {
         pickMedia(listOf(MediaData(uri)))
@@ -202,6 +228,7 @@ class ComposeViewModel @Inject constructor(
                         is UploadEvent.ErrorEvent -> {
                             _media.update { mediaList -> mediaList.filter { it.localId != mediaItem.localId } }
                             _uploadError.emit(event.error)
+                            scheduleDraftAutoSave()
                             return@collect
                         }
                     }
@@ -217,11 +244,13 @@ class ComposeViewModel @Inject constructor(
                 }
         }
         updateCloseConfirmation()
+        scheduleDraftAutoSave()
         return mediaItem
     }
 
     fun changeStatusVisibility(visibility: Status.Visibility) {
         _statusVisibility.value = visibility
+        scheduleDraftAutoSave()
     }
 
     private fun addUploadedMedia(
@@ -245,26 +274,31 @@ class ComposeViewModel @Inject constructor(
             )
             mediaList + mediaItem
         }
+        scheduleDraftAutoSave()
     }
 
     fun removeMediaFromQueue(item: QueuedMedia) {
         mediaUploader.cancelUploadScope(item.localId)
         _media.update { mediaList -> mediaList.filter { it.localId != item.localId } }
         updateCloseConfirmation()
+        scheduleDraftAutoSave()
     }
 
     fun toggleMarkSensitive() {
         this._markMediaAsSensitive.value = this._markMediaAsSensitive.value != true
+        scheduleDraftAutoSave()
     }
 
     fun updateContent(newContent: String?) {
         currentContent = newContent
         updateCloseConfirmation()
+        scheduleDraftAutoSave()
     }
 
     fun updateContentWarning(newContentWarning: String?) {
         currentContentWarning = newContentWarning
         updateCloseConfirmation()
+        scheduleDraftAutoSave()
     }
 
     private fun updateCloseConfirmation() {
@@ -311,12 +345,16 @@ class ComposeViewModel @Inject constructor(
         _showContentWarning.value = value
         contentWarningStateChanged = true
         updateCloseConfirmation()
+        scheduleDraftAutoSave()
     }
 
     fun deleteDraft() {
         viewModelScope.launch {
+            draftDeleteRequested = true
+            autoSaveJob?.cancelAndJoin()
             if (draftId != 0) {
-                draftHelper.deleteDraftAndAttachments(draftId)
+                val accountId = accountManager.activeAccount?.id ?: return@launch
+                draftHelper.deleteDraftAndAttachments(draftId, accountId)
             }
         }
     }
@@ -325,34 +363,78 @@ class ComposeViewModel @Inject constructor(
         mediaUploader.cancelUploadScope(*_media.value.map { it.localId }.toIntArray())
     }
 
-    suspend fun saveDraft(content: String, contentWarning: String) {
-        val mediaUris: MutableList<String> = mutableListOf()
-        val mediaDescriptions: MutableList<String?> = mutableListOf()
-        val mediaFocus: MutableList<Attachment.Focus?> = mutableListOf()
-        for (item in _media.value) {
-            mediaUris.add(item.uri.toString())
-            mediaDescriptions.add(item.description)
-            mediaFocus.add(item.focus)
+    suspend fun saveDraft(content: String, contentWarning: String): Int {
+        draftDeleteRequested = false
+        currentContent = content
+        currentContentWarning = contentWarning
+        return persistCurrentDraft(content, contentWarning)
+    }
+
+    private suspend fun persistCurrentDraft(content: String, contentWarning: String): Int {
+        if (draftDeleteRequested || !shouldPersistCurrentDraft()) {
+            return draftId
         }
 
-        draftHelper.saveDraft(
-            draftId = draftId,
-            accountId = accountManager.activeAccount?.id!!,
-            inReplyToId = inReplyToId,
-            content = content,
-            contentWarning = contentWarning,
-            sensitive = _markMediaAsSensitive.value,
-            visibility = _statusVisibility.value,
-            mediaUris = mediaUris,
-            mediaDescriptions = mediaDescriptions,
-            mediaFocus = mediaFocus,
-            poll = _poll.value,
-            failedToSend = false,
-            failedToSendAlert = false,
-            scheduledAt = _scheduledAt.value,
-            language = postLanguage,
-            statusId = originalStatusId
-        )
+        val accountId = accountManager.activeAccount?.id ?: return draftId
+
+        return draftSaveMutex.withLock {
+            val mediaUris: MutableList<String> = mutableListOf()
+            val mediaDescriptions: MutableList<String?> = mutableListOf()
+            val mediaFocus: MutableList<Attachment.Focus?> = mutableListOf()
+            for (item in _media.value) {
+                mediaUris.add(item.uri.toString())
+                mediaDescriptions.add(item.description)
+                mediaFocus.add(item.focus)
+            }
+
+            val savedDraftId = draftHelper.saveDraft(
+                draftId = draftId,
+                accountId = accountId,
+                inReplyToId = inReplyToId,
+                content = content,
+                contentWarning = contentWarning,
+                sensitive = _markMediaAsSensitive.value,
+                visibility = _statusVisibility.value,
+                mediaUris = mediaUris,
+                mediaDescriptions = mediaDescriptions,
+                mediaFocus = mediaFocus,
+                poll = _poll.value,
+                failedToSend = false,
+                failedToSendAlert = false,
+                scheduledAt = _scheduledAt.value,
+                language = postLanguage,
+                statusId = originalStatusId
+            )
+
+            draftId = savedDraftId
+            savedDraftId
+        }
+    }
+
+    private fun shouldPersistCurrentDraft(): Boolean {
+        return when (composeKind) {
+            ComposeKind.NEW, ComposeKind.EDIT_DRAFT ->
+                !currentContent.isNullOrBlank() ||
+                    !currentContentWarning.isNullOrBlank() ||
+                    _media.value.isNotEmpty() ||
+                    _poll.value != null
+            ComposeKind.EDIT_POSTED, ComposeKind.EDIT_SCHEDULED -> false
+        }
+    }
+
+    private fun scheduleDraftAutoSave() {
+        if (setupComplete && shouldPersistCurrentDraft()) {
+            autoSaveEvents.tryEmit(Unit)
+        }
+    }
+
+    fun flushPendingDraftSave(content: String, contentWarning: String) {
+        currentContent = content
+        currentContentWarning = contentWarning
+        runBlocking {
+            autoSaveJob?.cancelAndJoin()
+            persistCurrentDraft(content, contentWarning)
+        }
     }
 
     /**
@@ -360,6 +442,10 @@ class ComposeViewModel @Inject constructor(
      * Uses current state plus provided arguments.
      */
     suspend fun sendStatus(content: String, spoilerText: String, accountId: Long) {
+        currentContent = content
+        currentContentWarning = spoilerText
+        draftId = persistCurrentDraft(content, spoilerText)
+
         if (!scheduledTootId.isNullOrEmpty()) {
             api.deleteScheduledStatus(scheduledTootId!!)
         }
@@ -412,12 +498,19 @@ class ComposeViewModel @Inject constructor(
         updateMediaItem(localId) { mediaItem ->
             mediaItem.copy(description = description)
         }
+        scheduleDraftAutoSave()
     }
 
     fun updateFocus(localId: Int, focus: Attachment.Focus) {
         updateMediaItem(localId) { mediaItem ->
             mediaItem.copy(focus = focus)
         }
+        scheduleDraftAutoSave()
+    }
+
+    fun updateLanguage(language: String?) {
+        postLanguage = language
+        scheduleDraftAutoSave()
     }
 
     fun searchAutocompleteSuggestions(token: String): List<AutocompleteResult> {
@@ -556,6 +649,7 @@ class ComposeViewModel @Inject constructor(
     fun updatePoll(newPoll: NewPoll?) {
         _poll.value = newPoll
         updateCloseConfirmation()
+        scheduleDraftAutoSave()
     }
 
     fun updateScheduledAt(newScheduledAt: String?) {
@@ -564,6 +658,7 @@ class ComposeViewModel @Inject constructor(
         }
 
         _scheduledAt.value = newScheduledAt
+        scheduleDraftAutoSave()
     }
 
     val editing: Boolean
@@ -571,6 +666,7 @@ class ComposeViewModel @Inject constructor(
 
     private companion object {
         const val TAG = "ComposeViewModel"
+        const val AUTO_SAVE_DEBOUNCE_MILLIS = 300L
     }
 
     enum class ConfirmationKind {

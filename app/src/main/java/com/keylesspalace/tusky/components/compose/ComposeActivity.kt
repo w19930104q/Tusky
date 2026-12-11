@@ -655,7 +655,7 @@ class ComposeActivity :
                 position: Int,
                 id: Long
             ) {
-                viewModel.postLanguage = (parent.adapter.getItem(position) as Locale).modernLanguageCode
+                viewModel.updateLanguage((parent.adapter.getItem(position) as Locale).modernLanguageCode)
             }
 
             override fun onNothingSelected(parent: AdapterView<*>) {
@@ -783,6 +783,13 @@ class ComposeActivity :
         outState.putBoolean(CONTENT_WARNING_VISIBLE_KEY, viewModel.showContentWarning.value)
         outState.putString(SCHEDULED_TIME_KEY, viewModel.scheduledAt.value)
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onStop() {
+        val contentText = binding.composeEditField.text.toString()
+        val contentWarning = binding.composeContentWarningField.text.toString()
+        viewModel.flushPendingDraftSave(contentText, contentWarning)
+        super.onStop()
     }
 
     private fun displayTransientMessage(message: String) {
@@ -1106,7 +1113,7 @@ class ComposeActivity :
         } else if (characterCount <= maximumTootCharacters) {
             lifecycleScope.launch {
                 viewModel.sendStatus(contentText, spoilerText, activeAccount.id)
-                deleteDraftAndFinish()
+                finish()
             }
         } else {
             binding.composeEditField.error = getString(R.string.error_compose_character_limit)
@@ -1280,7 +1287,8 @@ class ComposeActivity :
             }
             .setNegativeButton(R.string.action_delete) { _, _ ->
                 viewModel.stopUploads()
-                deleteDraftAndFinish()
+                viewModel.deleteDraft()
+                finish()
             }
     }
 
@@ -1341,11 +1349,6 @@ class ComposeActivity :
             .setNegativeButton(R.string.action_continue_edit) { _, _ ->
                 // Do nothing, dialog will dismiss, user can continue editing
             }
-    }
-
-    private fun deleteDraftAndFinish() {
-        viewModel.deleteDraft()
-        finish()
     }
 
     private fun saveDraftAndFinish(contentText: String, contentWarning: String) {
